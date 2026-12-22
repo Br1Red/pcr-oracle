@@ -30,6 +30,19 @@ read from the TPM. (For those who are curious about what's going
 on under the hood, run the command with the "-d" option for
 debugging; use -ddd for really verbose output).
 
+On Btrfs, GRUB names files relative to the top level of the filesystem
+(e.g. `/@/.snapshots/1/snapshot/boot/grub/grub.cfg`). If such a path
+is not accessible directly, pcr-oracle uses `/proc/self/mountinfo` to
+find the mounted subvolume that contains it (for snapshots that are not
+booted, usually via `/.snapshots`). This also works when the root is not
+on Btrfs, e.g. an overlay on top of a read-only snapshot.
+
+Snapshots do not include nested subvolumes such as
+`/boot/grub/x86_64-efi`: they show an empty directory, while GRUB follows
+the reference into the original subvolume. For such files pcr-oracle
+hashes the subvolume currently mounted on that path and prints a
+warning; verify the prediction.
+
 ## Predict for the right point in time
 
 Of course, in order to be usable for full disk encryption,
