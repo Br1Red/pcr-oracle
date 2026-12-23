@@ -28,6 +28,7 @@ ORACLE_SRCS	= oracle.c \
 		  tpm2key.c \
 		  digest.c \
 		  runtime.c \
+		  btrfs.c \
 		  authenticode.c \
 		  ima.c \
 		  platform.c \

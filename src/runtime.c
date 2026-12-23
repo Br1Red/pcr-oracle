@@ -37,6 +37,7 @@
 
 #include "runtime.h"
 #include "bufparser.h"
+#include "btrfs.h"
 #include "digest.h"
 #include "testcase.h"
 #include "util.h"
@@ -285,23 +286,78 @@ runtime_digest_efi_file(const tpm_algo_info_t *algo, const char *path)
 	return md;
 }
 
+static void
+runtime_warn_redirected_mount(const char *mount_point)
+{
+	static char **warned;
+	static unsigned int warned_count;
+	char **grown;
+	unsigned int i;
+
+	for (i = 0; i < warned_count; ++i) {
+		if (!strcmp(warned[i], mount_point))
+			return;
+	}
+
+	warning("Some event log files are not accessible where GRUB read them; "
+		"hashing the subvolume mounted on %s instead. Verify the prediction.\n",
+		mount_point);
+
+	if ((grown = realloc(warned, (warned_count + 1) * sizeof(*warned))) != NULL) {
+		warned = grown;
+		if ((warned[warned_count] = strdup(mount_point)) != NULL)
+			warned_count++;
+	}
+}
+
+static bool
+runtime_resolve_btrfs_file(const char *path, char *resolved, size_t resolved_size)
+{
+	char redirect_mount[PATH_MAX];
+	FILE *mountinfo;
+	bool ok;
+
+	if ((mountinfo = fopen("/proc/self/mountinfo", "r")) == NULL) {
+		debug("Unable to open /proc/self/mountinfo: %m\n");
+		return false;
+	}
+	ok = btrfs_resolve_event_path(path, mountinfo, &btrfs_system_fs_ops,
+				resolved, resolved_size,
+				redirect_mount, sizeof(redirect_mount))
+	  && access(resolved, F_OK) == 0;
+	fclose(mountinfo);
+	if (!ok)
+		return false;
+
+	debug("  resolved Btrfs path %s to %s\n", path, resolved);
+	if (redirect_mount[0])
+		runtime_warn_redirected_mount(redirect_mount);
+	return true;
+}
+
 const tpm_evdigest_t *
 runtime_digest_rootfs_file(const tpm_algo_info_t *algo, const char *path)
 {
 	const tpm_evdigest_t *md;
+	const char *record_path = path;
 	char boot_path[PATH_MAX];
-
+	char btrfs_path[PATH_MAX];
 	if (testcase_playback)
 		return testcase_playback_rootfs_digest(testcase_playback, path, algo);
 
+	if (access(path, F_OK) < 0 && errno == ENOENT
+	 && runtime_resolve_btrfs_file(path, btrfs_path, sizeof(btrfs_path)))
+		path = btrfs_path;
 	if (access(path, F_OK) < 0 && strncmp(path, "/boot/", 6) != 0) {
-		snprintf(boot_path, sizeof(boot_path), "/boot%s", path);
-		if (access(boot_path, F_OK) == 0)
+		if (snprintf(boot_path, sizeof(boot_path), "/boot%s", path) < (int) sizeof(boot_path)
+		 && access(boot_path, F_OK) == 0) {
 			path = boot_path;
+			record_path = path;
+		}
 	}
 	md = digest_from_file(algo, path, 0);
 	if (md && testcase_recording)
-		testcase_record_rootfs_digest(testcase_recording, path, md);
+		testcase_record_rootfs_digest(testcase_recording, record_path, md);
 
 	return md;
 }
@@ -328,6 +384,42 @@ runtime_read_efi_application(const char *partition, const char *application)
 
 	if (result && testcase_recording)
 		testcase_record_efi_application(testcase_recording, partition, application, result);
+
+	return result;
+}
+
+/*
+ * Read a file that grub loads from its boot partition (grub.cfg, kernel, ...).
+ * The path is relative to that partition, which is usually mounted on /boot.
+ */
+buffer_t *
+runtime_read_boot_file(const char *path)
+{
+	static const char *prefixes[] = { "/boot", "", "/boot/efi", NULL };
+	char fullpath[PATH_MAX];
+	buffer_t *result = NULL;
+	unsigned int i;
+
+	if (path[0] != '/' || strstr(path, "/../") != NULL)
+		return NULL;
+
+	if (testcase_playback)
+		return testcase_playback_boot_file(testcase_playback, path);
+
+	for (i = 0; prefixes[i] != NULL; ++i) {
+		snprintf(fullpath, sizeof(fullpath), "%s%s", prefixes[i], path);
+		if (access(fullpath, R_OK) == 0) {
+			result = runtime_read_file(fullpath, 0);
+			break;
+		}
+	}
+
+	if (result == NULL && runtime_resolve_btrfs_file(path, fullpath, sizeof(fullpath))
+	 && access(fullpath, R_OK) == 0)
+		result = runtime_read_file(fullpath, 0);
+
+	if (result && testcase_recording)
+		testcase_record_boot_file(testcase_recording, path, result);
 
 	return result;
 }
